@@ -459,6 +459,49 @@ static void test_ps_menu(void) {
     assert(!strcmp(r.p->id, "re2r"));
 }
 
+/* Direct mapping: the camera turn follows mouse distance even when a flick
+ * asks for more than full tilt, and fast diagonals keep their direction. */
+static double turn_for(int counts_per_report, int reports, int hz, int *peak) {
+    KbmEngine e; kbm_init(&e);
+    e.map.sens = 4; e.map.smooth_ms = 16;
+    const uint64_t MS = 1000000ull, frame_ns = 1000000000ull / (uint64_t)hz;
+    double area = 0; *peak = 0;
+    uint64_t next_frame = 0; int sent = 0;
+    for (uint64_t t = 0; t < 2000 * MS; t += 100000) {
+        if (sent < reports && t >= (uint64_t)sent * MS + 10 * MS) {           /* 1000 Hz mouse */
+            uint8_t r[4] = {0, (uint8_t)(int8_t)counts_per_report, 0, 0}; kbm_mouse(&e, 0, r, 4, t); ++sent;
+        }
+        if (t >= next_frame) {
+            KbmFrame f; kbm_frame(&e, t, &f);
+            int v = f.rx - 128; if (v > *peak) *peak = v;
+            assert(f.ry == 128);
+            area += v * (double)frame_ns / 1e6;                              /* stick units * ms */
+            next_frame += frame_ns;
+        }
+    }
+    return area;
+}
+static void test_direct_mapping(void) {
+    int pk_slow, pk_fast;
+    double slow = turn_for(1, 400, 250, &pk_slow);    /* 400 counts, 0.4 s, under full tilt */
+    double fast = turn_for(40, 10, 250, &pk_fast);    /* same 400 counts in 10 ms: a flick */
+    printf("direct: 400 counts slow turn=%.0f (peak %d), flick turn=%.0f (peak %d)\n", slow, pk_slow, fast, pk_fast);
+    assert(pk_slow < 127 && pk_fast == 127);
+    assert(fast > slow * 0.9 && fast < slow * 1.1);   /* flick turns as far as the slow move */
+    /* fast diagonal 3:1 with dead zone 0 / curve 0: radial, not snapped to 45 degrees */
+    KbmEngine e; kbm_init(&e);
+    e.map.sens = 8; e.map.smooth_ms = 16;
+    const uint64_t MS = 1000000ull;
+    for (int i = 0; i < 8; ++i) { uint8_t m[4] = {0, 60, 20, 0}; kbm_mouse(&e, 0, m, 4, 1000 * MS + i * 2 * MS); }
+    KbmFrame f; kbm_frame(&e, 1016 * MS, &f);
+    int x = f.rx - 128, y = f.ry - 128;
+    printf("direct: fast 3:1 diagonal -> rx=%d ry=%d\n", x, y);
+    assert(x > 110 && y > 30 && y < 50 && x * x + y * y <= 128 * 128);
+    /* reversing direction drops what was still owed */
+    for (int i = 0; i < 4; ++i) { uint8_t m[4] = {0, (uint8_t)(int8_t)-5, 0, 0}; kbm_mouse(&e, 0, m, 4, 1100 * MS + i * MS); }
+    kbm_frame(&e, 1104 * MS, &f); assert(f.rx < 128);
+}
+
 /* Stick shaping: radial dead-zone jump, small-movement boost, dead-zone finder */
 static void test_stick_shaping(void) {
     static KbmConfig c;
@@ -713,10 +756,11 @@ int main(void) {
     test_vehicle_layers();
     test_ps_menu();
     test_stick_shaping();
+    test_direct_mapping();
     test_usb_descriptor_parser();
     test_custom_profiles();
     test_xbox_pad();
     test_two_devices();
-    puts("PASS: keys, RE2R/Requiem defaults, combos, wheel, rate-independent mouse, capture, config INI/JSON, title DB + auto profile, vehicle layers, PS5 menu profile, stick shaping + dead-zone finder, HID parser, custom profiles import/export, Xbox pads, two keyboard/mouse devices");
+    puts("PASS: keys, RE2R/Requiem defaults, combos, wheel, rate-independent mouse, capture, config INI/JSON, title DB + auto profile, vehicle layers, PS5 menu profile, stick shaping + dead-zone finder, direct mouse->stick, HID parser, custom profiles import/export, Xbox pads, two keyboard/mouse devices");
     return 0;
 }

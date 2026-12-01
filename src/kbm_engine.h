@@ -5,6 +5,12 @@
  * Mouse -> right stick is VELOCITY based: counts per millisecond measured over
  * a fixed time window (smooth_ms). The stick value therefore does not depend
  * on how often frames are built (60/120/250 Hz) nor on the game's frame rate.
+ *
+ * The mapping is direct and analog on both axes: the stick vector is always
+ * proportional to the mouse velocity vector (direction kept, length saturated
+ * radially at full tilt). When a fast flick asks for more than full tilt, the
+ * excess is carried and paid back right after, so the total camera turn still
+ * matches the distance the mouse travelled instead of being clipped.
  */
 #pragma once
 #include <stdint.h>
@@ -79,6 +85,12 @@ typedef struct {
     int keyboard_owner, mouse_owner;
     struct { uint64_t t; int16_t dx, dy; } ring[KBM_MOUSE_RING];
     unsigned ring_n, ring_head;
+    /* direct mapping: mouse distance the stick could not deliver yet because it
+     * was already at full tilt (linear stick units * microseconds), paid back
+     * after the motion so camera rotation follows mouse distance */
+    int64_t carry_x, carry_y;
+    long prev_dx, prev_dy, prev_ox, prev_oy;   /* last frame: wanted / sent (linear units) */
+    uint64_t prev_t;
     uint64_t wheel_up_until, wheel_down_until;
     /* capture: next NEW key/mouse-button press is reported instead of mapped */
     /* pointer mode (PS5 browser): mouse -> left stick cursor, LMB = cross,

@@ -163,6 +163,8 @@ void kbm_disconnect(KbmEngine *e, int owner) {
         for (int c = KBM_KEY_MOUSE1; c <= KBM_KEY_MOUSE5; ++c) { e->down[c] = 0; e->suppress[c] = 0; }
         e->ring_n = 0;
         e->wheel_up_until = e->wheel_down_until = 0;
+        e->carry_x = e->carry_y = 0;
+        e->prev_dx = e->prev_dy = e->prev_ox = e->prev_oy = 0;
     }
 }
 
@@ -171,6 +173,8 @@ void kbm_reset_motion(KbmEngine *e) {
     e->dpad_mask = 0; e->dpad_until = e->dpad_next = 0;
     e->ring_n = 0;
     e->wheel_up_until = e->wheel_down_until = 0;
+    e->carry_x = e->carry_y = 0;
+    e->prev_dx = e->prev_dy = e->prev_ox = e->prev_oy = 0;
 }
 
 int kbm_is_down(const KbmEngine *e, uint8_t code) { return e->down[code] && !e->suppress[code]; }
@@ -189,17 +193,13 @@ static long isqrt(long v) {
     return r;
 }
 
-/* Right stick from raw (unclamped) stick units. Radial, like a real stick:
- * the direction is kept, the length is saturated at 127, optionally boosted
- * for small values (curve) and lifted over the game's dead zone (dz).
- * dz = 0 and curve = 0 keep the per-axis behaviour of v0.6-v0.9. */
+/* Right stick from linear stick units already inside the 127 circle. Radial,
+ * like a real stick: the direction is kept, small values are optionally
+ * boosted (curve) and lifted over the game's dead zone (dz). Never clamps the
+ * axes one by one (that snapped fast motion to 8 directions, like a D-pad). */
 static void shape_stick(long sx, long sy, int dz, int curve, int *ox, int *oy) {
     if (!sx && !sy) { *ox = *oy = 0; return; }
-    if (!dz && !curve) {
-        *ox = (int)(sx > 127 ? 127 : sx < -127 ? -127 : sx);
-        *oy = (int)(sy > 127 ? 127 : sy < -127 ? -127 : sy);
-        return;
-    }
+    if (!dz && !curve) { *ox = (int)sx; *oy = (int)sy; return; }
     long mag = isqrt(sx * sx + sy * sy);
     if (mag < 1) mag = 1;
     long m = mag > 127 ? 127 : mag;
@@ -209,6 +209,32 @@ static void shape_stick(long sx, long sy, int dz, int curve, int *ox, int *oy) {
     if (out > 127) out = 127;
     *ox = (int)(sx * out / mag);
     *oy = (int)(sy * out / mag);
+}
+
+/* Saturate (x, y) to the 127 circle, keeping the direction. */
+static void clamp_radial(long *x, long *y) {
+    long mag2 = *x * *x + *y * *y;
+    if (mag2 <= 127L * 127L) return;
+    long mag = isqrt(mag2);
+    if (mag < 1) mag = 1;
+    *x = *x * 127 / mag;
+    *y = *y * 127 / mag;
+}
+
+#define KBM_CARRY_MAX_US 300000ll   /* pay back at most 0.3 s of full tilt */
+static void carry_settle(int64_t *c, long wanted, long sent, int64_t dt_us) {
+    int64_t before = *c;
+    *c += (int64_t)(wanted - sent) * dt_us;
+    if ((before > 0 && *c < 0) || (before < 0 && *c > 0)) *c = 0;   /* paid back */
+    const int64_t cap = 127 * KBM_CARRY_MAX_US;
+    if (*c > cap) *c = cap;
+    if (*c < -cap) *c = -cap;
+}
+
+static void motion_idle(KbmEngine *e, uint64_t t_ns) {
+    e->carry_x = e->carry_y = 0;
+    e->prev_dx = e->prev_dy = e->prev_ox = e->prev_oy = 0;
+    e->prev_t = t_ns;
 }
 
 static int stick_axis(long v_milli, long sens_pct, int ratio_pct, int deadzone) {
@@ -312,12 +338,14 @@ void kbm_frame(KbmEngine *e, uint64_t t_ns, KbmFrame *o) {
         o->ry = 128;
         if (e->wheel_up_until > t_ns)   o->ry = 128 - 100;
         if (e->wheel_down_until > t_ns) o->ry = 128 + 100;
+        motion_idle(e, t_ns);
         return;
     }
 
-    if (e->map.mouse_dpad) { o->rx = 128; o->ry = 128; return; }   /* menus: no camera */
+    if (e->map.mouse_dpad) { o->rx = 128; o->ry = 128; motion_idle(e, t_ns); return; }   /* menus: no camera */
 
-    if (e->calib_active) {                             /* dead-zone finder ramp */
+    if (e->calib_active) {
+        motion_idle(e, t_ns);                             /* dead-zone finder ramp */
         uint64_t steps = t_ns > e->calib_start ? (t_ns - e->calib_start) / KBM_CALIB_STEP_NS : 0;
         if (steps > KBM_CALIB_MAX) { e->calib_active = 0; e->calib_result = -3; steps = 0; }
         e->calib_value = (int)steps;
@@ -332,8 +360,26 @@ void kbm_frame(KbmEngine *e, uint64_t t_ns, KbmFrame *o) {
     int dz = clampi(e->map.deadzone, 0, 90);
     long stx = vx * sens_pct * 16 / 100000;
     long sty = vy * sens_pct * 16 / 100000 * clampi(e->map.yratio, 25, 400) / 100;
+
+    /* settle what the previous frame wanted but could not send (full tilt) */
+    int64_t dt_us = t_ns > e->prev_t ? (int64_t)((t_ns - e->prev_t) / 1000ull) : 0;
+    if (dt_us > 50000) dt_us = 50000;                  /* stalled loop: don't over-credit */
+    carry_settle(&e->carry_x, e->prev_dx, e->prev_ox, dt_us);
+    carry_settle(&e->carry_y, e->prev_dy, e->prev_oy, dt_us);
+    /* reversing the mouse cancels what is still owed in the old direction */
+    if ((stx > 0 && e->carry_x < 0) || (stx < 0 && e->carry_x > 0)) e->carry_x = 0;
+    if ((sty > 0 && e->carry_y < 0) || (sty < 0 && e->carry_y > 0)) e->carry_y = 0;
+
+    /* owed distance is paid over one smoothing window, on top of the motion */
+    int64_t win_us = (int64_t)win * 1000;
+    long ox = stx + (long)(e->carry_x / win_us);
+    long oy = sty + (long)(e->carry_y / win_us);
+    clamp_radial(&ox, &oy);
+    e->prev_dx = stx; e->prev_dy = sty; e->prev_ox = ox; e->prev_oy = oy;
+    e->prev_t = t_ns;
+
     int rx, ry;
-    shape_stick(stx, sty, dz, clampi(e->map.curve, 0, 100), &rx, &ry);
+    shape_stick(ox, oy, dz, clampi(e->map.curve, 0, 100), &rx, &ry);
     if (e->map.invert_y) ry = -ry;
     o->rx = (uint8_t)(128 + clampi(rx, -127, 127));
     o->ry = (uint8_t)(128 + clampi(ry, -127, 127));
